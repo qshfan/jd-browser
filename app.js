@@ -1,13 +1,17 @@
 // Read-only job browser over the Supabase Data API (schema `api`).
 //   GET /jobs?select=<list fields>       recent jobs, once, when the page opens
+//   GET /jobs?select=posted_at&limit=1   the oldest posting date, for the date pickers
+//   GET /jobs?select=<list fields>       older jobs, once, when a date range needs them
 //   GET /rpc/search_jobs?q=…&select=id   ids matching a text search, best first
 //   GET /jobs?source_job_id=…            one job with its description
 //   GET /priority_companies              the companies "Priority" means, for "Which?"
 // The jobs change once a day, so the list is loaded once and the search,
 // posted, seniority and priority filters run in the browser: no request, no
 // wait. Only the text search goes to the database, and its answers are cached.
-// Only jobs posted in the last RECENT_DAYS are loaded: older ones are mostly
-// filled, and the cut-off keeps the download the same size as the table grows.
+// Only jobs posted in the last RECENT_DAYS are loaded at first: older ones are
+// mostly filled, and the cut-off keeps the first download the same size as the
+// table grows. The date pickers still reach back to the oldest posting; a range
+// that starts before the cut-off loads the older jobs too, once.
 // Filters and the open job live in the URL, so a link shows the same view.
 
 "use strict";
@@ -21,6 +25,7 @@ const RECENT_DAYS = 60;
 const cutoff = localDate(-RECENT_DAYS);
 // Posted since the cut-off, or (no posting date) first seen since then.
 const RECENT = ["or", `(posted_at.gte.${cutoff},and(posted_at.is.null,first_seen_at.gte.${cutoff}))`];
+const OLDER = ["or", `(posted_at.lt.${cutoff},and(posted_at.is.null,first_seen_at.lt.${cutoff}))`];
 
 const form = document.getElementById("filters");
 const list = document.getElementById("list");
@@ -29,7 +34,9 @@ const more = document.getElementById("more");
 const reader = document.getElementById("reader");
 const clearDates = document.getElementById("clear-dates");
 
-let jobs = null;          // every job, newest first; null until loaded
+let jobs = null;          // loaded jobs, newest first; null until loaded
+let older = null;         // Promise of the older jobs being added to `jobs`; null until needed
+let haveOlder = false;    // the older jobs are in `jobs`
 const matches = new Map(); // text query -> Promise of source_job_ids, best match first
 let shown = [];           // jobs passing the current filters, in display order
 let rendered = 0;         // how many of `shown` are in the list
@@ -57,12 +64,12 @@ async function get(path, params) {
 
 // -- data -------------------------------------------------------------------------
 
-async function loadAllJobs() {
+async function loadJobs(when) {
   const rows = [];
   for (;;) {
     const page = await get("jobs", [
       ["select", LIST_FIELDS],
-      RECENT,
+      when,
       ["order", "first_seen_at.desc,posted_at.desc.nullslast,source_job_id.desc"],
       ["limit", API_PAGE],
       ["offset", rows.length],
@@ -72,9 +79,51 @@ async function loadAllJobs() {
   }
 }
 
+// Older jobs carry `older: true`, so the list without a date range stays recent.
+function loadOlder() {
+  older ??= loadJobs(OLDER).then(
+    (rows) => {
+      for (const job of rows) job.older = true;
+      jobs = jobs.concat(rows).sort(newestFirst);
+      haveOlder = true;
+    },
+    (error) => {
+      older = null; // let a failed load be retried
+      throw error;
+    },
+  );
+  return older;
+}
+
+// The same order the API sorts by.
+function newestFirst(a, b) {
+  return compareDesc(a.first_seen_at, b.first_seen_at)
+    || compareDesc(a.posted_at, b.posted_at)
+    || compareDesc(a.source_job_id, b.source_job_id);
+}
+
+function compareDesc(a, b) {
+  if (a === b) return 0;
+  if (a == null) return 1; // nulls last
+  if (b == null) return -1;
+  return a < b ? 1 : -1;
+}
+
+function oldestPosting() {
+  return get("jobs", [["select", "posted_at"], ["posted_at", "not.is.null"], ["order", "posted_at.asc"], ["limit", 1]])
+    .then((rows) => rows[0]?.posted_at);
+}
+
+// No date range: the recent jobs. A range that starts before the cut-off, or
+// has no start, needs the older ones too.
+function needsOlder(f) {
+  return (f.from || f.to) && (!f.from || f.from < cutoff);
+}
+
+// Not limited to recent jobs: ids of jobs not loaded are dropped in showJobs.
 function textMatches(q) {
   if (!matches.has(q)) {
-    const ids = get("rpc/search_jobs", [["q", q], ["select", "source_job_id"], RECENT])
+    const ids = get("rpc/search_jobs", [["q", q], ["select", "source_job_id"]])
       .then((rows) => rows.map((row) => row.source_job_id));
     ids.catch(() => matches.delete(q)); // let a failed search be retried
     matches.set(q, ids);
@@ -134,6 +183,7 @@ function syncDates(changed) {
 }
 
 function passes(job, f) {
+  if (job.older && !f.from && !f.to) return false;
   if (f.search && !job.search_names.includes(f.search)) return false;
   if (f.from && !(job.posted_at && job.posted_at >= f.from)) return false;
   if (f.to && !(job.posted_at && job.posted_at <= f.to)) return false;
@@ -148,6 +198,16 @@ async function showJobs() {
   if (!jobs) return;
   const mine = ++request;
   const f = filters();
+  if (needsOlder(f) && !haveOlder) {
+    count.textContent = "Loading older jobs…";
+    try {
+      await loadOlder();
+    } catch (error) {
+      if (mine === request) showError(error);
+      return;
+    }
+    if (mine !== request) return;
+  }
   let ordered = jobs;
   if (f.q) {
     count.textContent = "Searching…";
@@ -382,7 +442,7 @@ function fillSearches() {
 function fillPriorityCompanies(companies) {
   const counts = new Map();
   for (const job of jobs) {
-    if (job.priority) counts.set(job.company.toLowerCase(), (counts.get(job.company.toLowerCase()) || 0) + 1);
+    if (job.priority && !job.older) counts.set(job.company.toLowerCase(), (counts.get(job.company.toLowerCase()) || 0) + 1);
   }
   const items = document.getElementById("priority-companies");
   for (const { company } of companies) {
@@ -397,10 +457,10 @@ function fillPriorityCompanies(companies) {
   document.getElementById("which").hidden = false;
 }
 
-function limitDates() {
+function limitDates(oldest) {
   const posted = jobs.map((job) => job.posted_at).filter(Boolean).sort();
   for (const input of [form.from, form.to]) {
-    input.min = posted[0] || cutoff;
+    input.min = oldest || posted[0] || cutoff;
     input.max = localDate();
   }
 }
@@ -431,11 +491,14 @@ if (initialJob) openJob(initialJob);
 count.textContent = "Loading jobs…";
 const priorityCompanies = get("priority_companies", [["select", "company"]]);
 priorityCompanies.catch(() => {}); // handled below, once the jobs are in
-loadAllJobs().then(
+const oldest = oldestPosting();
+oldest.catch(() => {}); // without it, the pickers start at the oldest recent job
+loadJobs(RECENT).then(
   (rows) => {
     jobs = rows;
     fillSearches();
     limitDates();
+    oldest.then(limitDates, () => {});
     showJobs();
     // Without the list, "Which?" just stays hidden.
     priorityCompanies.then(fillPriorityCompanies, () => {});
