@@ -425,14 +425,11 @@ function formatDate(iso) {
 // -- start ----------------------------------------------------------------------------
 
 function fillSearches() {
-  const counts = new Map();
-  for (const job of jobs) {
-    for (const name of job.search_names) counts.set(name, (counts.get(name) || 0) + 1);
-  }
-  for (const name of [...counts.keys()].sort()) {
+  const names = new Set(jobs.flatMap((job) => job.search_names));
+  for (const name of [...names].sort()) {
     const option = document.createElement("option");
     option.value = name;
-    option.textContent = `${name} (${counts.get(name)})`;
+    option.textContent = name;
     form.search.append(option);
   }
   form.search.value = form.search.dataset.wanted || "";
