@@ -47,3 +47,7 @@ only read the `api` schema.
   loads the older jobs, once, and adds them to the list.
 - `api` must be listed under Supabase > Settings > Data API > Exposed schemas.
 - Filters and the open job are kept in the URL, so a copied link shows the same view.
+- Jobs are listed by latest posting date first, so a reposted job comes back to
+  the top and says "Reposted". `posted_at` is the latest date LinkedIn shows and
+  `first_posted_at` the first; both, and `reposted`, come from jd_hub's
+  `006_first_posted_at.sql`, which must be run before this page is deployed.

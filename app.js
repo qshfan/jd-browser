@@ -19,7 +19,7 @@
 const { supabaseUrl, publishableKey, pageSize } = window.JD_CONFIG;
 const API = `${supabaseUrl}/rest/v1`;
 const LIST_FIELDS =
-  "source,source_job_id,title,company,location,posted_at,first_seen_at,priority,seniority_level,search_names";
+  "source,source_job_id,title,company,location,posted_at,first_posted_at,reposted,first_seen_at,priority,seniority_level,search_names";
 const API_PAGE = 1000; // the Data API returns at most 1000 rows per request
 const RECENT_DAYS = 60;
 const cutoff = localDate(-RECENT_DAYS);
@@ -34,7 +34,7 @@ const more = document.getElementById("more");
 const reader = document.getElementById("reader");
 const clearDates = document.getElementById("clear-dates");
 
-let jobs = null;          // loaded jobs, newest first; null until loaded
+let jobs = null;          // loaded jobs, latest (re)posted first; null until loaded
 let older = null;         // Promise of the older jobs being added to `jobs`; null until needed
 let haveOlder = false;    // the older jobs are in `jobs`
 const matches = new Map(); // text query -> Promise of source_job_ids, best match first
@@ -70,7 +70,7 @@ async function loadJobs(when) {
     const page = await get("jobs", [
       ["select", LIST_FIELDS],
       when,
-      ["order", "first_seen_at.desc,posted_at.desc.nullslast,source_job_id.desc"],
+      ["order", "posted_at.desc.nullslast,first_seen_at.desc,source_job_id.desc"],
       ["limit", API_PAGE],
       ["offset", rows.length],
     ]);
@@ -95,10 +95,11 @@ function loadOlder() {
   return older;
 }
 
-// The same order the API sorts by.
+// The same order the API sorts by: latest posting date first, so a repost comes
+// to the top (posted_at is the latest date LinkedIn shows, a repost's included).
 function newestFirst(a, b) {
-  return compareDesc(a.first_seen_at, b.first_seen_at)
-    || compareDesc(a.posted_at, b.posted_at)
+  return compareDesc(a.posted_at, b.posted_at)
+    || compareDesc(a.first_seen_at, b.first_seen_at)
     || compareDesc(a.source_job_id, b.source_job_id);
 }
 
@@ -258,7 +259,7 @@ function jobItem(job) {
   button.append(
     span("job__title", job.title),
     span("job__where", [job.company, job.location].filter(Boolean).join(", ")),
-    span("job__when", `Posted ${relativeDay(job.posted_at)}${job.priority ? ", priority company" : ""}`),
+    span("job__when", `${job.reposted ? "Reposted" : "Posted"} ${relativeDay(job.posted_at)}${job.priority ? ", priority company" : ""}`),
   );
   button.addEventListener("click", () => openJob(job.source_job_id));
   item.append(button);
@@ -331,7 +332,8 @@ function jobView(job) {
     ["Function", job.job_function],
     ["Industry", job.industries],
     ["Work type", job.work_type],
-    ["Posted", job.posted_at && `${formatDate(job.posted_at)} (${relativeDay(job.posted_at)})`],
+    [job.reposted ? "Reposted" : "Posted", job.posted_at && `${formatDate(job.posted_at)} (${relativeDay(job.posted_at)})`],
+    ["First posted", job.reposted && job.first_posted_at && formatDate(job.first_posted_at)],
     ["First seen", job.first_seen_at && formatDate(job.first_seen_at)],
     ["Found by", (job.search_names || []).join(", ")],
   ];
